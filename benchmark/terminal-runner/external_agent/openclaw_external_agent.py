@@ -2234,7 +2234,16 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
-        """Extract all top-level JSON objects from *text* after stripping ANSI codes."""
+        """Extract top-level JSON objects from *text* after stripping ANSI codes.
+
+        A complete JSON array is a diagnostic value, not an agent reply.  The
+        previous brace-only scan descended into such arrays and promoted an
+        embedded object (often containing a stale ``TASK_COMPLETE`` marker)
+        to the current reply.  Decode each complete value in order and skip
+        arrays as a whole.  For ordinary log prefixes such as ``[INFO]``, a
+        failed array decode advances to the next line so its later object can
+        still be considered without promoting nested fragments.
+        """
         cleaned = OpenClawExternalAgent._strip_ansi(text).strip()
         if not cleaned:
             return []
@@ -2242,26 +2251,37 @@ class OpenClawExternalAgent(BaseAgent):
         results: list[dict[str, Any]] = []
         decoder = json.JSONDecoder(strict=False)
         pos = 0
-        while True:
-            brace = cleaned.find("{", pos)
-            if brace == -1:
+        while pos < len(cleaned):
+            starts = [
+                index for index in (
+                    cleaned.find("{", pos), cleaned.find("[", pos)
+                ) if index != -1
+            ]
+            if not starts:
                 break
+            start = min(starts)
             try:
-                parsed, end = decoder.raw_decode(cleaned, brace)
+                parsed, end = decoder.raw_decode(cleaned, start)
             except json.JSONDecodeError:
-                pos = brace + 1
+                # A bracket in a human log prefix is not a JSON value. If it
+                # looks like an array but is malformed, skip that line so a
+                # nested object cannot be mistaken for a top-level reply.
+                newline = cleaned.find("\n", start)
+                pos = newline + 1 if newline != -1 else start + 1
                 continue
             except (ValueError, RecursionError):
                 # Decoder limits (integer digits or nesting) can reject a
                 # whole log record. Do not promote its nested objects.
-                newline = cleaned.find("\n", brace)
+                newline = cleaned.find("\n", start)
                 if newline == -1:
                     break
                 pos = newline + 1
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
-            pos = max(end, brace + 1)
+            # Advance beyond the entire top-level value. This skips nested
+            # objects inside diagnostic arrays and preserves later replies.
+            pos = max(end, start + 1)
         return results
 
     @classmethod
